@@ -1,118 +1,219 @@
 """
 ws_client.py
-Cliente HTTP para el WS origen (Banner / Academic Partnership).
+Cliente del WS AcademicPartnership (vía Azure API Management).
 
-Flujo de autenticación:
-  1. Antes de CADA llamada de datos, se genera un token nuevo
-     (el WS exige token por llamada, no reutilización entre llamadas).
-  2. POST a WS_TOKEN_URL con:
-       - Body (x-www-form-urlencoded): grant_type=password&username={WS_AUTH_USERNAME}
-       - Header: Authorization: Basic base64(WS_AUTH_USERNAME:WS_AUTH_PASSWORD)
-     Respuesta: {"access_token": "...", "token_type": "bearer", "expires_in": 299}
-  3. La llamada de datos usa: Authorization: Bearer {access_token}
+Autenticación:
+  1. Token OAuth2 client_credentials contra Azure AD:
+       POST https://login.microsoftonline.com/{WS_TENANT_ID}/oauth2/v2.0/token
+       (x-www-form-urlencoded: client_id, client_secret, scope, grant_type)
+     El token se cachea (compartido entre los 5 threads de main.py) y se
+     renueva 2 min antes de expirar. Si el WS responde 401 se fuerza uno nuevo.
+  2. Cada request al APIM lleva 3 headers:
+       Authorization: Bearer <token>
+       Ocp-Apim-Subscription-Key: <WS_APIM_KEY>
+       vpd: <WS_VPD, default AOL>
 
-URLs reales:
-  Token:  https://prd-apwn-int01.ban.anahuac.mx/wsAcademicPartnership/token
-  Datos:  https://prd-apwn-int01.ban.anahuac.mx/wsAcademicPartnership/api/{endpoint}
-          (endpoint en minúsculas: applicant, billing, enrollment, section, student)
+Rutas (GET):  {WS_BASE_URL}/Student | /Enrollment | /Billing | /Section | /Applicant
 
-Maneja reintentos con backoff exponencial para compensar la inestabilidad del WS.
-Cada reintento también regenera el token, por si el anterior expiró durante una
-llamada lenta (ej. Student tarda ~2 min).
+Billing: CODIGO_DETALLE, DESCRIPCION_DETALLE, FECHA_TRANSACCION, CODIGO y
+DESCRIPCION se normalizan a MAYÚSCULAS aunque lleguen con otro formato.
+
+Variables de entorno (NINGÚN secreto va en el código):
+  WS_CLIENT_ID        (obligatoria)
+  WS_CLIENT_SECRET    (obligatoria)
+  WS_APIM_KEY         (obligatoria)  -> Ocp-Apim-Subscription-Key
+  WS_TENANT_ID        (opcional, default: tenant de Anáhuac)
+  WS_SCOPE            (opcional, default: api://b5a64239-.../.default)
+  WS_VPD              (opcional, default: AOL)
+  WS_BASE_URL         (opcional, default: APIMDEV01 -> cambiar al host productivo)
 """
 
-import os
-import time
-import logging
-import requests
-from requests.auth import HTTPBasicAuth
-from dotenv import load_dotenv
+from __future__ import annotations
 
-load_dotenv()
+import logging
+import os
+import threading
+import time
+
+import requests
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:  # en producción las variables vienen del entorno
+    pass
+
 logger = logging.getLogger(__name__)
 
-WS_BASE_URL      = os.environ.get("WS_BASE_URL", "").rstrip("/")
-WS_TOKEN_URL     = os.environ.get("WS_TOKEN_URL", "")
-WS_AUTH_USERNAME = os.environ.get("WS_AUTH_USERNAME", "")
-WS_AUTH_PASSWORD = os.environ.get("WS_AUTH_PASSWORD", "")
+# ------------------------------------------------------------------
+# Configuración
+# ------------------------------------------------------------------
+TENANT_ID = os.environ.get("WS_TENANT_ID") or "0d8d6b97-e05d-460c-b6b5-19b7d020f47a"
+TOKEN_URL = f"https://login.microsoftonline.com/{TENANT_ID}/oauth2/v2.0/token"
+SCOPE = os.environ.get("WS_SCOPE") or "api://b5a64239-ff9c-4adf-aea7-b5103cbdd9a4/.default"
+VPD = os.environ.get("WS_VPD") or "AOL"
+BASE_URL = (
+    os.environ.get("WS_BASE_URL")
+    or "https://APIMDEV01.redanahuac.mx/api-pub-academicpartnership/v1/api"
+).rstrip("/")
 
-WS_TIMEOUT     = int(os.environ.get("WS_TIMEOUT_SEGUNDOS", 300))
-MAX_REINTENTOS = int(os.environ.get("WS_MAX_REINTENTOS", 3))
-BACKOFF_SEG    = int(os.environ.get("WS_BACKOFF_SEGUNDOS", 10))
-TOKEN_TIMEOUT  = 30
+MAX_INTENTOS = 3
+ESPERA_REINTENTO_SEG = 10
+TIMEOUT_SEG = 300            # Student puede tardar ~2 min
+TOKEN_TIMEOUT_SEG = 30
+MARGEN_EXPIRACION_SEG = 120  # renovar el token 2 min antes de que expire
+
+ENDPOINTS = ("Student", "Enrollment", "Billing", "Section", "Applicant")
+
+# Billing: campos que ahora llegan en MAYÚSCULAS. Clave = forma canónica
+# (mayúsculas sin "_") para reconocer CodigoDetalle, codigo_detalle, etc.
+_BILLING_CAMPOS = ("CODIGO_DETALLE", "DESCRIPCION_DETALLE", "FECHA_TRANSACCION", "CODIGO", "DESCRIPCION")
+_BILLING_CANON = {c.replace("_", ""): c for c in _BILLING_CAMPOS}
+
+# ------------------------------------------------------------------
+# Token (cache compartido entre threads)
+# ------------------------------------------------------------------
+_token_lock = threading.Lock()
+_token: str | None = None
+_token_expira: float = 0.0
 
 
-def _obtener_token() -> str:
-    """
-    Genera un token nuevo. Se llama antes de cada request de datos
-    (el WS exige token por llamada).
-    """
-    payload = f"grant_type=password&username={WS_AUTH_USERNAME}"
-    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+def _requerir_env(nombre: str) -> str:
+    valor = os.environ.get(nombre)
+    if not valor:
+        raise RuntimeError(f"Falta la variable de entorno {nombre}")
+    return valor
 
+
+def _pedir_token() -> tuple[str, float]:
     resp = requests.post(
-        WS_TOKEN_URL,
-        data=payload,
-        headers=headers,
-        auth=HTTPBasicAuth(WS_AUTH_USERNAME, WS_AUTH_PASSWORD),
-        timeout=TOKEN_TIMEOUT,
+        TOKEN_URL,
+        data={
+            "client_id": _requerir_env("WS_CLIENT_ID"),
+            "client_secret": _requerir_env("WS_CLIENT_SECRET"),
+            "scope": SCOPE,
+            "grant_type": "client_credentials",
+        },
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        timeout=TOKEN_TIMEOUT_SEG,
     )
     resp.raise_for_status()
-    data = resp.json()
-
-    token = data.get("access_token")
+    body = resp.json()
+    token = body.get("access_token")
     if not token:
-        raise ValueError(f"Respuesta de token sin access_token: {data}")
+        raise RuntimeError(f"Azure AD no devolvió access_token: {str(body)[:200]}")
+    return token, float(body.get("expires_in", 3600))
 
-    return token
 
-
-def llamar_endpoint(endpoint: str, params: dict) -> list[dict]:
+def get_token(rechazado: str | None = None) -> str:
     """
-    Llama a /{endpoint} con los parámetros dados.
-    Genera un token nuevo antes de cada intento.
-    Reintenta hasta MAX_REINTENTOS veces con backoff exponencial.
+    Devuelve un token vigente (cacheado). Lo renueva si está por expirar.
+    rechazado: token que el WS respondió con 401; si sigue siendo el cacheado
+    se descarta. Si otro thread ya lo renovó, se reutiliza el nuevo (evita que
+    5 threads pidan 5 tokens a la vez).
+    """
+    global _token, _token_expira
+    with _token_lock:
+        if rechazado is not None and rechazado == _token:
+            _token = None
+        if _token is None or time.time() >= _token_expira:
+            _token, expires_in = _pedir_token()
+            _token_expira = time.time() + expires_in - MARGEN_EXPIRACION_SEG
+            logger.info(f"Token Azure AD renovado (vigente ~{int(expires_in)}s)")
+        return _token
+
+
+def _get(url: str, params: dict, token: str) -> requests.Response:
+    return requests.get(
+        url,
+        params=params,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Ocp-Apim-Subscription-Key": _requerir_env("WS_APIM_KEY"),
+            "vpd": VPD,
+        },
+        timeout=TIMEOUT_SEG,
+    )
+
+
+# ------------------------------------------------------------------
+# Normalización de respuesta
+# ------------------------------------------------------------------
+def _extraer_lista(data) -> list:
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for k in ("response", "data"):
+            if isinstance(data.get(k), list):
+                return data[k]
+    raise ValueError(f"Respuesta inesperada del WS (no es lista): {str(data)[:200]}")
+
+
+def _normalizar_billing(registros: list) -> list:
+    """Renombra a MAYÚSCULAS los 5 campos de Billing, sea cual sea su formato."""
+    for r in registros:
+        if not isinstance(r, dict):
+            continue
+        for k in list(r.keys()):
+            destino = _BILLING_CANON.get(k.upper().replace("_", ""))
+            if destino and k != destino:
+                r[destino] = r.pop(k)
+    return registros
+
+
+# ------------------------------------------------------------------
+# API pública
+# ------------------------------------------------------------------
+def llamar_endpoint(nombre: str, params: dict) -> list:
+    """
+    GET {WS_BASE_URL}/{nombre}?params con hasta 3 intentos (10s entre ellos).
 
     Args:
-        endpoint: 'student' | 'enrollment' | 'applicant' | 'section' | 'billing'
-                  (no es sensible a mayúsculas, se normaliza internamente)
-        params:   dict con los query params (periodo, fecha_inicio, etc.)
+        nombre: 'Student' | 'Enrollment' | 'Billing' | 'Section' | 'Applicant'
+        params: query params (periodo, fecha_inicio, fecha_fin, ...)
 
     Returns:
         Lista de dicts con los registros del WS.
 
     Raises:
-        RuntimeError si todos los reintentos fallan.
+        RuntimeError si el nombre no es válido, falta configuración o fallan
+        los 3 intentos.
     """
-    url = f"{WS_BASE_URL}/{endpoint.lower()}"
+    if nombre not in ENDPOINTS:
+        raise RuntimeError(f"Endpoint desconocido: {nombre!r} (válidos: {', '.join(ENDPOINTS)})")
+    for var in ("WS_CLIENT_ID", "WS_CLIENT_SECRET", "WS_APIM_KEY"):
+        _requerir_env(var)
+
+    url = f"{BASE_URL}/{nombre}"
     ultimo_error = None
 
-    for intento in range(1, MAX_REINTENTOS + 1):
+    for intento in range(1, MAX_INTENTOS + 1):
         try:
-            logger.info(f"[{endpoint}] Intento {intento}/{MAX_REINTENTOS} | params={params}")
+            logger.info(f"[{nombre}] Intento {intento}/{MAX_INTENTOS} | params={params}")
 
-            token = _obtener_token()
-            headers = {"Authorization": f"Bearer {token}"}
-
-            resp = requests.get(url, params=params, headers=headers, timeout=WS_TIMEOUT)
+            token = get_token()
+            resp = _get(url, params, token)
+            if resp.status_code == 401:
+                # Token rechazado: forzar uno nuevo y repetir de inmediato
+                logger.warning(f"[{nombre}] 401 del WS, renovando token y reintentando")
+                resp = _get(url, params, get_token(rechazado=token))
             resp.raise_for_status()
 
-            data = resp.json()
-            if not isinstance(data, list):
-                raise ValueError(f"Respuesta inesperada del WS (no es lista): {type(data)}")
+            registros = _extraer_lista(resp.json())
+            if nombre == "Billing":
+                registros = _normalizar_billing(registros)
 
-            logger.info(f"[{endpoint}] OK → {len(data)} registros")
-            return data
+            logger.info(f"[{nombre}] OK → {len(registros)} registros")
+            return registros
 
-        except (requests.RequestException, ValueError) as e:
+        except (requests.RequestException, ValueError, RuntimeError) as e:
             ultimo_error = e
-            logger.warning(f"[{endpoint}] Intento {intento} falló: {e}")
-            if intento < MAX_REINTENTOS:
-                espera = BACKOFF_SEG * (2 ** (intento - 1))   # 10s, 20s, 40s
-                logger.info(f"[{endpoint}] Esperando {espera}s antes de reintentar...")
-                time.sleep(espera)
+            logger.warning(f"[{nombre}] Intento {intento} falló: {e}")
+            if intento < MAX_INTENTOS:
+                logger.info(f"[{nombre}] Esperando {ESPERA_REINTENTO_SEG}s antes de reintentar...")
+                time.sleep(ESPERA_REINTENTO_SEG)
 
     raise RuntimeError(
-        f"[{endpoint}] Falló después de {MAX_REINTENTOS} intentos. "
+        f"[{nombre}] Falló después de {MAX_INTENTOS} intentos. "
         f"Último error: {ultimo_error}"
     )
