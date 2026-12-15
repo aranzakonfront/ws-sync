@@ -50,7 +50,7 @@ logger = logging.getLogger(__name__)
 # ------------------------------------------------------------------
 TENANT_ID = os.environ.get("WS_TENANT_ID") or "0d8d6b97-e05d-460c-b6b5-19b7d020f47a"
 TOKEN_URL = f"https://login.microsoftonline.com/{TENANT_ID}/oauth2/v2.0/token"
-SCOPE = os.environ.get("WS_SCOPE") or "api://b5a64239-ff9c-4adf-aea7-b5103cbdd9a4/.default"
+SCOPE = os.environ.get("WS_SCOPE") or "api://7c23e208-b37a-49b6-a0bd-79b93ce28378/.default"
 VPD = os.environ.get("WS_VPD") or "AOL"
 BASE_URL = (
     os.environ.get("WS_BASE_URL")
